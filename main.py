@@ -395,8 +395,9 @@ async def tmdb_proxy_relay(path: str, request: Request):
 # ---------- HOME FEED (TMDB) ----------
 @app.get("/home", response_model=List[TMDBMovieCard])
 async def home(
-    category: str = Query("popular"),
-    limit: int = Query(24, ge=1, le=50),
+    category: str = Query("trending"),
+    limit: int = Query(24, ge=1, le=40),
+    page: int = Query(1, ge=1)
 ):
     """
     Home feed for Streamlit (posters).
@@ -406,13 +407,13 @@ async def home(
     """
     try:
         if category == "trending":
-            data = await tmdb_get("/trending/movie/day", {"language": "en-US"})
+            data = await tmdb_get("/trending/movie/day", {"language": "en-US", "page": page})
             return await tmdb_cards_from_results(data.get("results", []), limit=limit)
 
         if category not in {"popular", "top_rated", "upcoming", "now_playing"}:
             raise HTTPException(status_code=400, detail="Invalid category")
 
-        data = await tmdb_get(f"/movie/{category}", {"language": "en-US", "page": 1})
+        data = await tmdb_get(f"/movie/{category}", {"language": "en-US", "page": page})
         return await tmdb_cards_from_results(data.get("results", []), limit=limit)
 
     except HTTPException:

@@ -1,0 +1,14 @@
+backend
+
+cd d:\coding\AI_PROJECT
+.\.venv\Scripts\Activate.ps1
+cd movie-rec
+uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+
+
+frontend
+
+cd d:\coding\AI_PROJECT
+.\.venv\Scripts\Activate.ps1
+cd movie-rec
+streamlit run app.py --server.port 8501
