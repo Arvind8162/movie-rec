@@ -1,3 +1,4 @@
+# main.py
 import os
 import pickle
 from typing import Optional, List, Dict, Any, Tuple
@@ -5,10 +6,11 @@ from typing import Optional, List, Dict, Any, Tuple
 import numpy as np
 import pandas as pd
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
+
 
 # =========================
 # ENV
@@ -27,7 +29,7 @@ if not TMDB_API_KEY:
 # =========================
 # FASTAPI APP
 # =========================
-app = FastAPI(title="Movie Recommender API", version="1.0")
+app = FastAPI(title="Movie Recommender API", version="4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -36,6 +38,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # =========================
 # PICKLE GLOBALS
@@ -54,6 +57,7 @@ tfidf_obj: Any = None
 
 TITLE_TO_IDX: Optional[Dict[str, int]] = None
 
+
 # =========================
 # MODELS
 # =========================
@@ -63,6 +67,7 @@ class TMDBMovieCard(BaseModel):
     poster_url: Optional[str] = None
     release_date: Optional[str] = None
     vote_average: Optional[float] = None
+    genre_ids: Optional[List[int]] = None
 
 
 class TMDBMovieDetails(BaseModel):
@@ -73,6 +78,10 @@ class TMDBMovieDetails(BaseModel):
     poster_url: Optional[str] = None
     backdrop_url: Optional[str] = None
     genres: List[dict] = []
+    runtime: Optional[int] = None
+    vote_average: Optional[float] = None
+    vote_count: Optional[int] = None
+    tagline: Optional[str] = None
 
 
 class TFIDFRecItem(BaseModel):
@@ -87,7 +96,34 @@ class SearchBundleResponse(BaseModel):
     tfidf_recommendations: List[TFIDFRecItem]
     genre_recommendations: List[TMDBMovieCard]
 
-    # =========================
+
+class TMDBGenre(BaseModel):
+    id: int
+    name: str
+
+
+class GenreDiscoverResponse(BaseModel):
+    """Paginated genre discover response"""
+    genre: TMDBGenre
+    movies: List[TMDBMovieCard]
+    page: int
+    total_pages: int
+    total_results: int
+    sort_by: str
+
+
+class MultiGenreDiscoverResponse(BaseModel):
+    """Multi-genre discover response"""
+    genre_ids: List[int]
+    genre_names: List[str]
+    movies: List[TMDBMovieCard]
+    page: int
+    total_pages: int
+    total_results: int
+    sort_by: str
+
+
+# =========================
 # UTILS
 # =========================
 def _norm_title(t: str) -> str:
@@ -102,28 +138,45 @@ def make_img_url(path: Optional[str]) -> Optional[str]:
 
 async def tmdb_get(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Safe TMDB GET:
-    - Network errors -> 502
-    - TMDB API errors -> 502 with detail
+    Safe TMDB GET with fallback strategies:
+    - Tries direct TMDB first (quick timeout)
+    - Falls back to TMDB via custom proxy base if TMDB_PROXY is set
+    - Uses transport with IPv4-only to avoid IPv6 block issues
     """
     q = dict(params)
     q["api_key"] = TMDB_API_KEY
 
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(f"{TMDB_BASE}{path}", params=q)
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"TMDB request error: {type(e).__name__} | {repr(e)}",
-        )
+    # If TMDB_PROXY env is set, use it as the ONLY base URL (skip direct)
+    tmdb_proxy = os.getenv("TMDB_PROXY", "").strip()
+    if tmdb_proxy:
+        bases = [tmdb_proxy.rstrip("/")]
+    else:
+        bases = [TMDB_BASE]
 
-    if r.status_code != 200:
-        raise HTTPException(
-            status_code=502, detail=f"TMDB error {r.status_code}: {r.text}"
-        )
+    last_error = None
+    for base in bases:
+        url = f"{base}{path}"
+        try:
+            # Force IPv4 via local_address to avoid IPv6 blocks
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+            async with httpx.AsyncClient(timeout=30, transport=transport) as client:
+                r = await client.get(url, params=q)
 
-    return r.json()
+            if r.status_code == 200:
+                return r.json()
+            else:
+                last_error = f"TMDB error {r.status_code}: {r.text[:200]}"
+                continue
+
+        except httpx.RequestError as e:
+            last_error = f"TMDB request error ({base}): {type(e).__name__}"
+            continue
+
+    raise HTTPException(
+        status_code=502,
+        detail=last_error or "All TMDB endpoints failed. Check network/VPN.",
+    )
+
 
 async def tmdb_cards_from_results(
     results: List[dict], limit: int = 20
@@ -137,9 +190,11 @@ async def tmdb_cards_from_results(
                 poster_url=make_img_url(m.get("poster_path")),
                 release_date=m.get("release_date"),
                 vote_average=m.get("vote_average"),
+                genre_ids=m.get("genre_ids"),
             )
         )
     return out
+
 
 async def tmdb_movie_details(movie_id: int) -> TMDBMovieDetails:
     data = await tmdb_get(f"/movie/{movie_id}", {"language": "en-US"})
@@ -151,7 +206,12 @@ async def tmdb_movie_details(movie_id: int) -> TMDBMovieDetails:
         poster_url=make_img_url(data.get("poster_path")),
         backdrop_url=make_img_url(data.get("backdrop_path")),
         genres=data.get("genres", []) or [],
+        runtime=data.get("runtime"),
+        vote_average=data.get("vote_average"),
+        vote_count=data.get("vote_count"),
+        tagline=data.get("tagline"),
     )
+
 
 async def tmdb_search_movies(query: str, page: int = 1) -> Dict[str, Any]:
     """
@@ -173,6 +233,7 @@ async def tmdb_search_first(query: str) -> Optional[dict]:
     data = await tmdb_search_movies(query=query, page=1)
     results = data.get("results", [])
     return results[0] if results else None
+
 
 # =========================
 # TF-IDF Helpers
@@ -248,6 +309,7 @@ def tfidf_recommend_titles(
             break
     return out
 
+
 async def attach_tmdb_card_by_title(title: str) -> Optional[TMDBMovieCard]:
     """
     Uses TMDB search by title to fetch poster for a local title.
@@ -263,9 +325,11 @@ async def attach_tmdb_card_by_title(title: str) -> Optional[TMDBMovieCard]:
             poster_url=make_img_url(m.get("poster_path")),
             release_date=m.get("release_date"),
             vote_average=m.get("vote_average"),
+            genre_ids=m.get("genre_ids"),
         )
     except Exception:
         return None
+
 
 # =========================
 # STARTUP: LOAD PICKLES
@@ -297,12 +361,35 @@ def load_pickles():
     if df is None or "title" not in df.columns:
         raise RuntimeError("df.pkl must contain a DataFrame with a 'title' column")
 
+
 # =========================
 # ROUTES
 # =========================
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+# ---------- TMDB PROXY RELAY ----------
+# When deployed to Render (which CAN reach TMDB), local instances
+# can set TMDB_PROXY=https://movie-rec-466x.onrender.com/tmdb-proxy
+# to relay TMDB requests through this endpoint.
+@app.get("/tmdb-proxy/{path:path}")
+async def tmdb_proxy_relay(path: str, request: Request):
+    """
+    Proxies requests to TMDB API. Used when local network blocks TMDB.
+    Set TMDB_PROXY=https://your-render-app.onrender.com/tmdb-proxy in .env
+    """
+    q = dict(request.query_params)
+    if "api_key" not in q:
+        q["api_key"] = TMDB_API_KEY
+
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.get(f"{TMDB_BASE}/{path}", params=q)
+        return r.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"TMDB proxy relay failed: {e}")
 
 
 # ---------- HOME FEED (TMDB) ----------
@@ -333,6 +420,7 @@ async def home(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Home route failed: {e}")
 
+
 # ---------- TMDB KEYWORD SEARCH (MULTIPLE RESULTS) ----------
 @app.get("/tmdb/search")
 async def tmdb_search(
@@ -354,7 +442,126 @@ async def movie_details_route(tmdb_id: int):
     return await tmdb_movie_details(tmdb_id)
 
 
-# ---------- GENRE RECOMMENDATIONS ----------
+# ---------- TMDB GENRES (LIST) ----------
+@app.get("/tmdb/genres", response_model=List[TMDBGenre])
+async def tmdb_genres(language: str = Query("en-US")):
+    """
+    Returns TMDB movie genres list, e.g. Action, Comedy, etc.
+    """
+    data = await tmdb_get("/genre/movie/list", {"language": language})
+    genres = data.get("genres") or []
+    return [TMDBGenre(id=int(g["id"]), name=str(g["name"])) for g in genres if g.get("id") is not None]
+
+
+# ---------- GENRE DISCOVERY (MOVIES BY genre_id) — PAGINATED ----------
+@app.get("/discover/genre", response_model=GenreDiscoverResponse)
+async def discover_by_genre(
+    genre_id: int = Query(...),
+    page: int = Query(1, ge=1, le=500),
+    limit: int = Query(20, ge=1, le=40),
+    sort_by: str = Query("popularity.desc"),
+    year: Optional[int] = Query(None, ge=1900, le=2030),
+    vote_avg_gte: Optional[float] = Query(None, ge=0, le=10),
+):
+    """
+    Discover movies by TMDB genre_id with pagination, sorting, and filters.
+    Sort options: popularity.desc, popularity.asc, vote_average.desc,
+                  vote_average.asc, release_date.desc, release_date.asc,
+                  revenue.desc, original_title.asc
+    """
+    params: Dict[str, Any] = {
+        "with_genres": genre_id,
+        "language": "en-US",
+        "sort_by": sort_by,
+        "page": page,
+    }
+    if year is not None:
+        params["primary_release_year"] = year
+    if vote_avg_gte is not None:
+        params["vote_average.gte"] = vote_avg_gte
+
+    discover = await tmdb_get("/discover/movie", params)
+    cards = await tmdb_cards_from_results(discover.get("results", []), limit=limit)
+
+    # Resolve genre name
+    genre_name = f"Genre {genre_id}"
+    try:
+        all_genres = await tmdb_get("/genre/movie/list", {"language": "en-US"})
+        for g in all_genres.get("genres", []):
+            if int(g["id"]) == genre_id:
+                genre_name = g["name"]
+                break
+    except Exception:
+        pass
+
+    return GenreDiscoverResponse(
+        genre=TMDBGenre(id=genre_id, name=genre_name),
+        movies=cards,
+        page=discover.get("page", page),
+        total_pages=min(discover.get("total_pages", 1), 500),
+        total_results=discover.get("total_results", 0),
+        sort_by=sort_by,
+    )
+
+
+# ---------- MULTI-GENRE DISCOVERY ----------
+@app.get("/discover/multi-genre", response_model=MultiGenreDiscoverResponse)
+async def discover_multi_genre(
+    genre_ids: str = Query(..., description="Comma-separated genre IDs, e.g. '28,12,878'"),
+    page: int = Query(1, ge=1, le=500),
+    limit: int = Query(20, ge=1, le=40),
+    sort_by: str = Query("popularity.desc"),
+    year: Optional[int] = Query(None, ge=1900, le=2030),
+    vote_avg_gte: Optional[float] = Query(None, ge=0, le=10),
+):
+    """
+    Discover movies matching ALL specified genres (AND logic).
+    Pass genre_ids as comma-separated string: '28,12' = Action AND Adventure.
+    """
+    # Parse and validate genre IDs
+    try:
+        ids = [int(x.strip()) for x in genre_ids.split(",") if x.strip()]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="genre_ids must be comma-separated integers")
+
+    if not ids:
+        raise HTTPException(status_code=400, detail="At least one genre_id is required")
+
+    params: Dict[str, Any] = {
+        "with_genres": ",".join(str(i) for i in ids),  # TMDB AND logic
+        "language": "en-US",
+        "sort_by": sort_by,
+        "page": page,
+    }
+    if year is not None:
+        params["primary_release_year"] = year
+    if vote_avg_gte is not None:
+        params["vote_average.gte"] = vote_avg_gte
+
+    discover = await tmdb_get("/discover/movie", params)
+    cards = await tmdb_cards_from_results(discover.get("results", []), limit=limit)
+
+    # Resolve genre names
+    genre_names: List[str] = []
+    try:
+        all_genres = await tmdb_get("/genre/movie/list", {"language": "en-US"})
+        genre_map = {int(g["id"]): g["name"] for g in all_genres.get("genres", [])}
+        genre_names = [genre_map.get(gid, f"Genre {gid}") for gid in ids]
+    except Exception:
+        genre_names = [f"Genre {gid}" for gid in ids]
+
+    return MultiGenreDiscoverResponse(
+        genre_ids=ids,
+        genre_names=genre_names,
+        movies=cards,
+        page=discover.get("page", page),
+        total_pages=min(discover.get("total_pages", 1), 500),
+        total_results=discover.get("total_results", 0),
+        sort_by=sort_by,
+    )
+
+
+# ---------- GENRE RECOMMENDATIONS (ALL GENRES OF A MOVIE) ----------
 @app.get("/recommend/genre", response_model=List[TMDBMovieCard])
 async def recommend_genre(
     tmdb_id: int = Query(...),
@@ -363,14 +570,37 @@ async def recommend_genre(
     """
     Given a TMDB movie ID:
     - fetch details
-    - pick first genre
-    - discover movies in that genre (popular)
+    - use ALL genres of the movie (not just first)
+    - discover movies matching those genres (popular)
     """
     details = await tmdb_movie_details(tmdb_id)
     if not details.genres:
         return []
 
-    genre_id = details.genres[0]["id"]
+    # Use all genre IDs for better recommendations
+    all_genre_ids = [g["id"] for g in details.genres]
+    genre_str = ",".join(str(gid) for gid in all_genre_ids)
+
+    discover = await tmdb_get(
+        "/discover/movie",
+        {
+            "with_genres": genre_str,
+            "language": "en-US",
+            "sort_by": "popularity.desc",
+            "page": 1,
+        },
+    )
+    cards = await tmdb_cards_from_results(discover.get("results", []), limit=limit)
+    return [c for c in cards if c.tmdb_id != tmdb_id]
+
+
+# ---------- GENRE STATS ----------
+@app.get("/genre/stats")
+async def genre_stats(genre_id: int = Query(...)):
+    """
+    Return basic stats for a genre: total movies, average rating, top year, etc.
+    """
+    # Fetch first page with vote data
     discover = await tmdb_get(
         "/discover/movie",
         {
@@ -380,8 +610,34 @@ async def recommend_genre(
             "page": 1,
         },
     )
-    cards = await tmdb_cards_from_results(discover.get("results", []), limit=limit)
-    return [c for c in cards if c.tmdb_id != tmdb_id]
+
+    results = discover.get("results", [])
+    total = discover.get("total_results", 0)
+
+    # Compute stats from available data
+    ratings = [m.get("vote_average", 0) for m in results if m.get("vote_average")]
+    years = []
+    for m in results:
+        rd = m.get("release_date", "")
+        if rd and len(rd) >= 4:
+            try:
+                years.append(int(rd[:4]))
+            except ValueError:
+                pass
+
+    avg_rating = round(sum(ratings) / len(ratings), 1) if ratings else 0
+    top_year = max(set(years), key=years.count) if years else None
+    year_range = f"{min(years)}–{max(years)}" if years else "N/A"
+
+    return {
+        "genre_id": genre_id,
+        "total_movies": total,
+        "avg_rating": avg_rating,
+        "top_year": top_year,
+        "year_range": year_range,
+        "sample_size": len(results),
+    }
+
 
 # ---------- TF-IDF ONLY (debug/useful) ----------
 @app.get("/recommend/tfidf")
@@ -437,14 +693,15 @@ async def search_bundle(
         card = await attach_tmdb_card_by_title(title)
         tfidf_items.append(TFIDFRecItem(title=title, score=score, tmdb=card))
 
-    # 2) Genre recommendations (TMDB discover by first genre)
+    # 2) Genre recommendations (TMDB discover by ALL genres)
     genre_recs: List[TMDBMovieCard] = []
     if details.genres:
-        genre_id = details.genres[0]["id"]
+        all_genre_ids = [g["id"] for g in details.genres]
+        genre_str = ",".join(str(gid) for gid in all_genre_ids)
         discover = await tmdb_get(
             "/discover/movie",
             {
-                "with_genres": genre_id,
+                "with_genres": genre_str,
                 "language": "en-US",
                 "sort_by": "popularity.desc",
                 "page": 1,
